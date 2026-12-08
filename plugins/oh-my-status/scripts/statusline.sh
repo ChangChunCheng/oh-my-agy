@@ -27,6 +27,15 @@ LAYOUT="default"
 # git_info() result cache TTL (seconds). 0 = disable caching (always
 # recompute). Non-numeric/negative → 10.
 : "${GIT_CACHE_TTL:=10}"
+# Git status mode: auto (full status + diff within GIT_TIMEOUT, degrades to
+# branch-only on timeout) | branch (read .git/HEAD only, never runs git) | off.
+: "${GIT_STATUS_MODE:=auto}"
+# Max seconds to wait for git commands before degrading to branch-only from
+# .git/HEAD (integer; 0 = no timeout). Non-numeric/negative → 2.
+: "${GIT_TIMEOUT:=2}"
+# Cooldown seconds after a git status timeout during which refreshes serve
+# live .git/HEAD without re-running git (0 = no cooldown).
+: "${GIT_SLOW_COOLDOWN:=60}"
 # Account segment. ACCOUNT_ICON is dash form: explicit "" disables it.
 : "${ACCOUNT_SHOW:=true}"
 : "${ACCOUNT_FORMAT:=user}"
@@ -69,6 +78,128 @@ source "$LAYOUT_FILE"
 # OMA_NOW_OVERRIDE is the test-only clock seam. Sets REPLY.
 _oma_now() { REPLY=${OMA_NOW_OVERRIDE:-${EPOCHSECONDS:-$(date +%s)}}; }
 
+# Millisecond clock without a fork on bash >= 5 (EPOCHREALTIME); falls back to
+# _oma_now * 1000 when OMA_NOW_OVERRIDE is set or on bash < 5. Sets REPLY.
+_oma_now_ms() {
+  if [ -z "${OMA_NOW_OVERRIDE:-}" ] && [ -n "${EPOCHREALTIME:-}" ]; then
+    local rt=${EPOCHREALTIME//[^0-9]/}
+    REPLY=${rt%???}
+    return 0
+  fi
+  _oma_now
+  REPLY=$((REPLY * 1000))
+}
+
+# Locate a timeout runner (memoized per $PATH): GNU/BusyBox `timeout` (skipping
+# Windows System32\timeout.exe), Homebrew `gtimeout`, or `perl` alarm fallback.
+# Sets _OMA_TIMEOUT_KIND (timeout | perl | none) and _OMA_TIMEOUT_BIN.
+_oma_find_timeout() {
+  if [ "${_OMA_TIMEOUT_PATH-}" = "${PATH-}" ] && [ -n "${_OMA_TIMEOUT_KIND-}" ]; then
+    return 0
+  fi
+  _OMA_TIMEOUT_PATH=${PATH-}
+  _OMA_TIMEOUT_KIND=none
+  _OMA_TIMEOUT_BIN=""
+  local p
+  p=$(command -v timeout 2>/dev/null)
+  case "$p" in
+    */[Ss][Yy][Ss][Tt][Ee][Mm]32/*|*/[Ss][Yy][Ss][Ww][Oo][Ww]64/*|*/[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/*)
+      p=""
+      [ -x /usr/bin/timeout ] && p=/usr/bin/timeout ;;
+  esac
+  if [ -n "$p" ]; then
+    _OMA_TIMEOUT_KIND=timeout
+    _OMA_TIMEOUT_BIN=$p
+    return 0
+  fi
+  p=$(command -v gtimeout 2>/dev/null)
+  if [ -n "$p" ]; then
+    _OMA_TIMEOUT_KIND=timeout
+    _OMA_TIMEOUT_BIN=$p
+    return 0
+  fi
+  p=$(command -v perl 2>/dev/null)
+  if [ -n "$p" ]; then
+    _OMA_TIMEOUT_KIND=perl
+    _OMA_TIMEOUT_BIN=$p
+    return 0
+  fi
+}
+
+# Run a command with an integer-second timeout ($1; 0 = unlimited).
+_oma_run_timed() {
+  local secs="$1"; shift
+  if [ "$secs" = 0 ]; then
+    "$@"
+    return $?
+  fi
+  _oma_find_timeout
+  case "$_OMA_TIMEOUT_KIND" in
+    timeout) "$_OMA_TIMEOUT_BIN" -k 1 "$secs" "$@" ;;
+    perl)    "$_OMA_TIMEOUT_BIN" -e 'alarm shift; exec @ARGV' "$secs" "$@" ;;
+    *)       "$@" ;;
+  esac
+}
+
+# Exit 0 iff $1 is a timeout/kill status returned by GNU/BusyBox timeout or perl
+# alarm (124=GNU SIGTERM, 137=SIGKILL, 142=SIGALRM, 143=BusyBox SIGTERM).
+_oma_is_timeout_rc() {
+  case "$1" in 124|137|142|143) return 0 ;; *) return 1 ;; esac
+}
+
+# Remaining integer-second budget given total timeout ($1) and start_ms ($2).
+# Sets REPLY and returns 0 when budget remains (>= 250ms), else returns 1.
+_oma_git_rem_s() {
+  local timeout="$1" start_ms="$2"
+  if [ "$timeout" = 0 ]; then REPLY=0; return 0; fi
+  _oma_now_ms
+  local rem_ms=$(( timeout * 1000 - (REPLY - start_ms) ))
+  if [ "$rem_ms" -lt 250 ]; then REPLY=""; return 1; fi
+  REPLY=$(( (rem_ms + 999) / 1000 ))
+  [ "$REPLY" -gt "$timeout" ] && REPLY=$timeout
+  [ "$REPLY" -lt 1 ] && REPLY=1
+  return 0
+}
+
+# Read the current branch name directly from .git/HEAD (no git process).
+# Sets REPLY to the branch name, or "" for detached HEAD, reftable placeholder,
+# non-repo, or unreadable HEAD. Works for normal repos, worktrees/submodules,
+# GIT_DIR, and bash < 5.
+_oma_git_head_branch() {
+  REPLY=""
+  local gd="${_OMA_GIT_DIR-}"
+  if [ -z "$gd" ]; then
+    if [ -n "${GIT_DIR-}" ]; then
+      gd=$GIT_DIR
+    else
+      local d l
+      d=$(pwd -P 2>/dev/null) || return 0
+      while :; do
+        if [ -d "$d/.git" ]; then
+          if [ -f "$d/.git/HEAD" ] && [ -d "$d/.git/objects" ]; then gd="$d/.git"; break; fi
+        elif [ -f "$d/.git" ]; then
+          l=; IFS= read -r l < "$d/.git" || [ -n "$l" ] || :
+          l=${l%$'\r'}
+          case $l in "gitdir: "*) l=${l#gitdir: } ;; *) l= ;; esac
+          case $l in /*|[A-Za-z]:*) ;; ?*) l=$d/$l ;; esac
+          gd=$l; break
+        fi
+        [ -z "$d" ] && return 0
+        d=${d%/*}
+      done
+    fi
+  fi
+  [ -n "$gd" ] && [ -f "$gd/HEAD" ] || return 0
+  local h=""
+  IFS= read -r h < "$gd/HEAD" 2>/dev/null || [ -n "$h" ] || return 0
+  h=${h%$'\r'}
+  case "$h" in
+    'ref: refs/heads/.invalid') REPLY="" ;;
+    'ref: refs/heads/'*)        REPLY=${h#'ref: refs/heads/'} ;;
+    *)                          REPLY="" ;;
+  esac
+}
+
 # Sweep crash-orphaned temp files (>30s old) from the state dir. A writer
 # SIGKILL'd between creating its temp file and the atomic rename leaves a
 # `gitcache-*.tmp.<pid>` (cached_git_info) behind.
@@ -89,18 +220,26 @@ _oma_sweep_stale_tmp() {
   done
 }
 
-# Git working-tree summary. Pure: runs git in the caller's $PWD, mutates no
-# globals. stdout = exactly one line, 6 TAB-joined fields (NO trailing newline):
+# Git working-tree summary (internal: sets GI_LINE and _OMA_GIT_TIMED_OUT=0|1
+# without a subshell). GI_LINE = 6 TAB-joined fields:
 #   <BRANCH>\t<ADD>\t<MOD>\t<DEL>\t<LINES_ADD>\t<LINES_DEL>
 # not-a-repo and detached HEAD → field 1 empty; fields 2–6 are integers.
-# Two git calls on the normal path (status -b, diff --numstat); the branch
-# comes from the `status -b` header and the counting is done in bash with the
-# same predicates the old grep/awk used. If `git status` fails (dubious
-# ownership, corrupt index, bare repo, cwd inside .git, git without
-# --no-ahead-behind) the old command sequence runs, so every error edge keeps
-# its old answer. Submodule guard: submodules are scanned only when
-# .gitmodules exists at the toplevel.
-git_info() {
+# Respects GIT_STATUS_MODE (auto | branch | off) and GIT_TIMEOUT (total budget
+# across git commands; 0 = unlimited). On a primary git status timeout, degrades
+# immediately to .git/HEAD branch-only without falling through to legacy git.
+_oma_git_info() {
+  GI_LINE=$'\t0\t0\t0\t0\t0'
+  _OMA_GIT_TIMED_OUT=0
+  local mode="${GIT_STATUS_MODE:-auto}"
+  case "$mode" in
+    off) return 0 ;;
+    branch)
+      _oma_git_walk
+      [ "$_OMA_GIT_FOUND" = none ] && return 0
+      _oma_git_head_branch
+      GI_LINE="${REPLY}"$'\t0\t0\t0\t0\t0'
+      return 0 ;;
+  esac
   local branch="" add=0 mod=0 del=0 ladd=0 ldel=0 toplevel
   # `git status` opportunistically refreshes the index, taking .git/index.lock.
   # agy kills a statusline that overruns its budget; a git killed
@@ -111,19 +250,43 @@ git_info() {
   local GIT_OPTIONAL_LOCKS=0; export GIT_OPTIONAL_LOCKS
   # Not inside any repo (and no GIT_* env): same answer git would give, no process.
   _oma_git_walk
-  [ "$_OMA_GIT_FOUND" = none ] && { printf '\t0\t0\t0\t0\t0'; return; }
-  # `$(exec 2>/dev/null; git ...)` instead of `$(git ... 2>/dev/null)`: bash only
-  # execs the last command of a command substitution in place (no extra fork)
-  # when that command has no redirections of its own.
-  local st h sub_status="" diff_stats has_sub="" l a d
-  if ! st=$(exec 2>/dev/null; git status --porcelain -b -uall --no-ahead-behind); then
-    _oma_git_info_legacy; return
+  [ "$_OMA_GIT_FOUND" = none ] && return 0
+
+  local timeout="${GIT_TIMEOUT:-2}" start_ms=0 rem_s=0 rc=0
+  case "$timeout" in ''|*[!0-9]*) timeout=2 ;; esac
+  if [ "$timeout" -gt 0 ]; then
+    _oma_find_timeout
+    _oma_now_ms; start_ms=$REPLY
+    rem_s=$timeout
+  fi
+
+  local st h sub_status="" diff_stats="" sub_diff="" has_sub="" l a d
+  st=$(exec 2>/dev/null; _oma_run_timed "$rem_s" git status --porcelain -b -uall --no-ahead-behind) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$timeout" -gt 0 ] && _oma_is_timeout_rc "$rc"; then
+      _OMA_GIT_TIMED_OUT=1
+      _oma_git_head_branch
+      GI_LINE="${REPLY}"$'\t0\t0\t0\t0\t0'
+      return 0
+    fi
+    _oma_git_info_legacy "$timeout" "$start_ms"
+    return 0
   fi
   # Toplevel (for the .gitmodules check): the walk's root; git decides when the
   # walk could not (GIT_* env, bash < 5, cwd gone).
-  if [ "$_OMA_GIT_FOUND" = repo ]; then toplevel=$_OMA_GIT_ROOT
-  else toplevel=$(git rev-parse --show-toplevel 2>/dev/null); fi
-  [ -n "$toplevel" ] || { _oma_git_info_legacy; return; }
+  if [ "$_OMA_GIT_FOUND" = repo ]; then
+    toplevel=$_OMA_GIT_ROOT
+  elif _oma_git_rem_s "$timeout" "$start_ms"; then
+    rc=0
+    toplevel=$(exec 2>/dev/null; _oma_run_timed "$REPLY" git rev-parse --show-toplevel) || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$timeout" -gt 0 ] && _oma_is_timeout_rc "$rc"; then
+      _OMA_GIT_TIMED_OUT=1
+      _oma_git_head_branch
+      GI_LINE="${REPLY}"$'\t0\t0\t0\t0\t0'
+      return 0
+    fi
+    [ -n "$toplevel" ] || { _oma_git_info_legacy "$timeout" "$start_ms"; return 0; }
+  fi
   h=${st%%$'\n'*}
   case $h in
     '## HEAD (no branch)') branch= ;;
@@ -131,12 +294,23 @@ git_info() {
     '## Initial commit on '*) branch=${h#'## Initial commit on '}; branch=${branch%%...*} ;;
     '## '*) branch=${h#'## '}; branch=${branch%%...*} ;;
   esac
-  [ -f "$toplevel/.gitmodules" ] && has_sub=1
-  if [ -n "$has_sub" ]; then
-    sub_status=$(git submodule foreach --quiet 'git status --porcelain -uall 2>/dev/null' 2>/dev/null)
-    diff_stats=$(git diff HEAD --numstat 2>/dev/null; git submodule foreach --quiet 'git diff HEAD --numstat 2>/dev/null' 2>/dev/null)
-  else
-    diff_stats=$(exec 2>/dev/null; git diff HEAD --numstat)
+  [ -n "$toplevel" ] && [ -f "$toplevel/.gitmodules" ] && has_sub=1
+  if [ -n "$has_sub" ] && _oma_git_rem_s "$timeout" "$start_ms"; then
+    rc=0
+    sub_status=$(exec 2>/dev/null; _oma_run_timed "$REPLY" git submodule foreach --quiet 'git status --porcelain -uall 2>/dev/null') || rc=$?
+    [ "$rc" -ne 0 ] && [ "$timeout" -gt 0 ] && _oma_is_timeout_rc "$rc" && sub_status=""
+  fi
+  if _oma_git_rem_s "$timeout" "$start_ms"; then
+    rc=0
+    diff_stats=$(exec 2>/dev/null; _oma_run_timed "$REPLY" git diff HEAD --numstat) || rc=$?
+    [ "$rc" -ne 0 ] && [ "$timeout" -gt 0 ] && _oma_is_timeout_rc "$rc" && diff_stats=""
+  fi
+  if [ -n "$has_sub" ] && _oma_git_rem_s "$timeout" "$start_ms"; then
+    rc=0
+    sub_diff=$(exec 2>/dev/null; _oma_run_timed "$REPLY" git submodule foreach --quiet 'git diff HEAD --numstat 2>/dev/null') || rc=$?
+    if [ "$rc" -eq 0 ] && [ -n "$sub_diff" ]; then
+      diff_stats="${diff_stats}${diff_stats:+$'\n'}${sub_diff}"
+    fi
   fi
   # Same predicates as the former grep -c: add ^A|^??, mod ^ M|^M|^AM, del ^ D|^D
   # (AM counts in both add and mod). The header and blank lines match nothing.
@@ -150,37 +324,92 @@ git_info() {
     [[ $a =~ ^[0-9]+$ ]] && ladd=$((ladd + 10#$a))
     [[ $d =~ ^[0-9]+$ ]] && ldel=$((ldel + 10#$d))
   done <<< "$diff_stats"
-  printf '%s\t%s\t%s\t%s\t%s\t%s' "$branch" "$add" "$mod" "$del" "$ladd" "$ldel"
+  printf -v GI_LINE '%s\t%s\t%s\t%s\t%s\t%s' "$branch" "$add" "$mod" "$del" "$ladd" "$ldel"
 }
 
-# The pre-5.2 command sequence, kept verbatim as the fallback when
-# `git status -b --no-ahead-behind` fails. Runs under git_info's exported
-# GIT_OPTIONAL_LOCKS=0. Prints the 6-field line itself.
+# Pure printing wrapper kept as the public helper API (mutates no globals).
+git_info() {
+  local GI_LINE _OMA_GIT_TIMED_OUT=0
+  _oma_git_info
+  printf '%s' "$GI_LINE"
+}
+
+# The pre-5.2 command sequence, kept as the fallback when
+# `git status -b --no-ahead-behind` fails with a non-timeout error. Runs under
+# _oma_git_info's exported GIT_OPTIONAL_LOCKS=0 and shares its timeout budget.
+# Sets GI_LINE (and _OMA_GIT_TIMED_OUT=1 on timeout).
 _oma_git_info_legacy() {
-  local branch="" add=0 mod=0 del=0 ladd=0 ldel=0 toplevel
-  if toplevel=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$toplevel" ]; then
-    branch=$(git branch --show-current 2>/dev/null)
-    local status sub_status all_status diff_stats has_sub=""
+  local timeout="${1:-0}" start_ms="${2:-0}"
+  local branch="" add=0 mod=0 del=0 ladd=0 ldel=0 toplevel="" rc=0
+  GI_LINE=$'\t0\t0\t0\t0\t0'
+  if ! _oma_git_rem_s "$timeout" "$start_ms"; then
+    _OMA_GIT_TIMED_OUT=1
+    _oma_git_head_branch
+    GI_LINE="${REPLY}"$'\t0\t0\t0\t0\t0'
+    return 0
+  fi
+  toplevel=$(exec 2>/dev/null; _oma_run_timed "$REPLY" git rev-parse --show-toplevel) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$timeout" -gt 0 ] && _oma_is_timeout_rc "$rc"; then
+      _OMA_GIT_TIMED_OUT=1
+      _oma_git_head_branch
+      GI_LINE="${REPLY}"$'\t0\t0\t0\t0\t0'
+    fi
+    return 0
+  fi
+  if [ -n "$toplevel" ]; then
+    if _oma_git_rem_s "$timeout" "$start_ms"; then
+      rc=0
+      branch=$(exec 2>/dev/null; _oma_run_timed "$REPLY" git branch --show-current) || rc=$?
+      if [ "$rc" -ne 0 ] && [ "$timeout" -gt 0 ] && _oma_is_timeout_rc "$rc"; then
+        _OMA_GIT_TIMED_OUT=1
+        _oma_git_head_branch
+        GI_LINE="${REPLY}"$'\t0\t0\t0\t0\t0'
+        return 0
+      fi
+    fi
+    local status="" sub_status="" all_status diff_stats="" sub_diff="" has_sub=""
     [ -f "$toplevel/.gitmodules" ] && has_sub=1
-    status=$(git status --porcelain -uall 2>/dev/null)
-    if [ -n "$has_sub" ]; then
-      sub_status=$(git submodule foreach --quiet 'git status --porcelain -uall 2>/dev/null' 2>/dev/null)
+    if _oma_git_rem_s "$timeout" "$start_ms"; then
+      rc=0
+      status=$(exec 2>/dev/null; _oma_run_timed "$REPLY" git status --porcelain -uall) || rc=$?
+      if [ "$rc" -ne 0 ] && [ "$timeout" -gt 0 ] && _oma_is_timeout_rc "$rc"; then
+        _OMA_GIT_TIMED_OUT=1
+        if [ -z "$branch" ]; then _oma_git_head_branch; branch=$REPLY; fi
+        GI_LINE="${branch}"$'\t0\t0\t0\t0\t0'
+        return 0
+      fi
     else
-      sub_status=""
+      _OMA_GIT_TIMED_OUT=1
+      if [ -z "$branch" ]; then _oma_git_head_branch; branch=$REPLY; fi
+      GI_LINE="${branch}"$'\t0\t0\t0\t0\t0'
+      return 0
+    fi
+    if [ -n "$has_sub" ] && _oma_git_rem_s "$timeout" "$start_ms"; then
+      rc=0
+      sub_status=$(exec 2>/dev/null; _oma_run_timed "$REPLY" git submodule foreach --quiet 'git status --porcelain -uall 2>/dev/null') || rc=$?
+      [ "$rc" -ne 0 ] && [ "$timeout" -gt 0 ] && _oma_is_timeout_rc "$rc" && sub_status=""
     fi
     all_status=$(printf '%s\n%s' "$status" "$sub_status")
     add=$(echo "$all_status" | grep -c '^A\|^??')
     mod=$(echo "$all_status" | grep -c '^ M\|^M\|^MM\|^AM')
     del=$(echo "$all_status" | grep -c '^ D\|^D')
-    if [ -n "$has_sub" ]; then
-      diff_stats=$(git diff HEAD --numstat 2>/dev/null; git submodule foreach --quiet 'git diff HEAD --numstat 2>/dev/null' 2>/dev/null)
-    else
-      diff_stats=$(git diff HEAD --numstat 2>/dev/null)
+    if _oma_git_rem_s "$timeout" "$start_ms"; then
+      rc=0
+      diff_stats=$(exec 2>/dev/null; _oma_run_timed "$REPLY" git diff HEAD --numstat) || rc=$?
+      [ "$rc" -ne 0 ] && [ "$timeout" -gt 0 ] && _oma_is_timeout_rc "$rc" && diff_stats=""
+    fi
+    if [ -n "$has_sub" ] && _oma_git_rem_s "$timeout" "$start_ms"; then
+      rc=0
+      sub_diff=$(exec 2>/dev/null; _oma_run_timed "$REPLY" git submodule foreach --quiet 'git diff HEAD --numstat 2>/dev/null') || rc=$?
+      if [ "$rc" -eq 0 ] && [ -n "$sub_diff" ]; then
+        diff_stats="${diff_stats}${diff_stats:+$'\n'}${sub_diff}"
+      fi
     fi
     ladd=$(echo "$diff_stats" | awk '{s+=$1} END {print s+0}')
     ldel=$(echo "$diff_stats" | awk '{s+=$2} END {print s+0}')
   fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s' "$branch" "$add" "$mod" "$del" "$ladd" "$ldel"
+  printf -v GI_LINE '%s\t%s\t%s\t%s\t%s\t%s' "$branch" "$add" "$mod" "$del" "$ladd" "$ldel"
 }
 
 # Locate the enclosing git repo with builtins only (no git process). Sets
@@ -207,6 +436,7 @@ _oma_git_walk() {
       if [ -f "$d/.git/HEAD" ] && [ -d "$d/.git/objects" ]; then _OMA_GIT_DIR=$d/.git; break; fi
     elif [ -f "$d/.git" ]; then
       l=; IFS= read -r l < "$d/.git" || [ -n "$l" ] || :
+      l=${l%$'\r'}
       case $l in "gitdir: "*) l=${l#gitdir: } ;; *) l= ;; esac
       case $l in /*|[A-Za-z]:*) ;; ?*) l=$d/$l ;; esac
       _OMA_GIT_DIR=$l; break                      # any gitfile = found; git decides
@@ -217,6 +447,7 @@ _oma_git_walk() {
   _OMA_GIT_ROOT=${d:-/}; _OMA_GIT_FOUND=repo; _OMA_GIT_COMMON=$_OMA_GIT_DIR
   if [ -n "$_OMA_GIT_DIR" ] && [ -f "$_OMA_GIT_DIR/commondir" ]; then
     c=; IFS= read -r c < "$_OMA_GIT_DIR/commondir" || [ -n "$c" ] || :
+    c=${c%$'\r'}
     case $c in /*|[A-Za-z]:*) _OMA_GIT_COMMON=$c ;; ?*) _OMA_GIT_COMMON=$_OMA_GIT_DIR/$c ;; esac
   fi
 }
@@ -232,29 +463,70 @@ _oma_git_walk() {
 # while edits to working-tree files show within the TTL. No git, no cat, no
 # subshell on a hit. Non-repo dirs never run git.
 _oma_cached_git_info() {
-  local ttl="$GIT_CACHE_TTL" wd key file stamp line epoch age out T=$'\t' re
+  local mode="${GIT_STATUS_MODE:-auto}"
+  case "$mode" in
+    off) GI_LINE=$'\t0\t0\t0\t0\t0'; return ;;
+    branch)
+      _oma_git_walk
+      if [ "$_OMA_GIT_FOUND" = none ]; then GI_LINE=$'\t0\t0\t0\t0\t0'; return; fi
+      _oma_git_head_branch
+      GI_LINE="${REPLY}"$'\t0\t0\t0\t0\t0'
+      return ;;
+  esac
+  local ttl="$GIT_CACHE_TTL" timeout="${GIT_TIMEOUT:-2}" slow_ttl="${GIT_SLOW_COOLDOWN:-60}"
+  local wd key file stamp slow line epoch age T=$'\t' re slow_re slow_ep slow_t eff_slow
   case "$ttl" in ''|*[!0-9]*) ttl=10 ;; esac
+  case "$timeout" in ''|*[!0-9]*) timeout=2 ;; esac
+  case "$slow_ttl" in ''|*[!0-9]*) slow_ttl=60 ;; esac
   _oma_git_walk
   if [ "$_OMA_GIT_FOUND" = none ]; then GI_LINE=$'\t0\t0\t0\t0\t0'; return; fi
-  if [ "$ttl" = 0 ]; then GI_LINE=$(git_info); return; fi
+  if [ "$ttl" = 0 ]; then _oma_git_info; return; fi
   if [ "$_OMA_GIT_FOUND" = skip ]; then wd=$(pwd -P 2>/dev/null)   # bash < 5 or cd failed: old key path
   else wd=$PWD; fi                                                # the walk already did `cd -P -e .`
   # cwd gone (getcwd fails): compute fresh and write nothing, so a missing cwd
   # can never poison a shared key.
-  [ -n "$wd" ] || { GI_LINE=$(git_info); return; }
-  key=${wd//[^A-Za-z0-9]/-}; file="$OMA_STATE_DIR/gitcache-$key"; stamp="$file.stamp"
+  [ -n "$wd" ] || { _oma_git_info; return; }
+  key=${wd//[^A-Za-z0-9]/-}; file="$OMA_STATE_DIR/gitcache-$key"; stamp="$file.stamp"; slow="$file.slow"
+  # Slow-repo cooldown: after a primary git status timeout, serve live branch
+  # from .git/HEAD without re-running git until the cooldown expires (or the
+  # user raises GIT_TIMEOUT / disables timeout).
+  if [ "$slow_ttl" -gt 0 ] && [ "$timeout" -gt 0 ] && [ -f "$slow" ] && IFS= read -r line < "$slow"; then
+    slow_re="^(0|[1-9][0-9]{0,17})(${T}([1-9][0-9]{0,6}))?$"
+    if [[ $line =~ $slow_re ]]; then
+      slow_ep=${BASH_REMATCH[1]}
+      slow_t=${BASH_REMATCH[3]:-$timeout}
+      eff_slow=$slow_ttl
+      [ "$ttl" -gt "$eff_slow" ] && eff_slow=$ttl
+      _oma_now; age=$((REPLY - slow_ep))
+      if [ "$timeout" -le "$slow_t" ] && [ "$age" -ge 0 ] && [ "$age" -le "$eff_slow" ]; then
+        _oma_git_head_branch
+        GI_LINE="${REPLY}"$'\t0\t0\t0\t0\t0'
+        return
+      fi
+    fi
+  fi
   if [ -f "$file" ] && [ -f "$stamp" ] && IFS= read -r line < "$file"; then
     re="^(0|[1-9][0-9]{0,17})${T}[^${T}]*${T}[0-9]+${T}[0-9]+${T}[0-9]+${T}[0-9]+${T}[0-9]+$"
     if [[ $line =~ $re ]]; then
       _oma_now; epoch=${line%%"$T"*}; age=$((REPLY - epoch))
-      if [ "$age" -le "$ttl" ] && _oma_git_fresh "$stamp"; then GI_LINE=${line#*"$T"}; return; fi
+      if [ "$age" -ge 0 ] && [ "$age" -le "$ttl" ] && _oma_git_fresh "$stamp"; then GI_LINE=${line#*"$T"}; return; fi
     fi
   fi
   [ -d "$OMA_STATE_DIR" ] || mkdir -p "$OMA_STATE_DIR" 2>/dev/null
   { : > "$stamp"; } 2>/dev/null; _oma_now; epoch=$REPLY
-  out=$(git_info)
-  { printf '%s\t%s\n' "$epoch" "$out" > "$file"; } 2>/dev/null
-  GI_LINE=$out
+  _oma_git_info
+  if [ "${_OMA_GIT_TIMED_OUT:-0}" = 1 ]; then
+    _oma_now; epoch=$REPLY
+    if [ "$slow_ttl" -gt 0 ] && [ "$timeout" -gt 0 ]; then
+      { printf '%s\t%s\n' "$epoch" "$timeout" > "$slow"; } 2>/dev/null
+      [ -f "$file" ] && rm -f "$file" 2>/dev/null
+    else
+      { printf '%s\t%s\n' "$epoch" "$GI_LINE" > "$file"; } 2>/dev/null
+    fi
+  else
+    [ -f "$slow" ] && rm -f "$slow" 2>/dev/null
+    { printf '%s\t%s\n' "$epoch" "$GI_LINE" > "$file"; } 2>/dev/null
+  fi
 }
 # 0 iff the stamp ($1) is strictly newer than every existing invalidation file.
 _oma_git_fresh() {

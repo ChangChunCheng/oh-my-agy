@@ -6,7 +6,7 @@ A themeable statusline for Antigravity CLI (`agy`) with 9 color themes and 7 lay
 
 - **9 themes**: `catppuccin`, `dracula`, `nord`, `gruvbox`, `tokyonight`, `onedark`, `solarized`, `rosepine`, `mygo`
 - **7 layouts**: `default`, `minimal`, `powerline`, `pure`, `fancy`, `fancy2`, `mygo`
-- **Fast git status**: model, directory, branch, file and line counts, cached and invalidated immediately when `.git` refs or the index change; non-repo directories never run `git`
+- **Fast git status**: model, directory, branch, file and line counts, cached and invalidated immediately when `.git` refs or the index change; non-repo directories never run `git`, and slow filesystems (such as WSL `/mnt/*` 9p/drvfs or huge repos) automatically degrade to `.git/HEAD` branch-only before hitting `agy`'s 5-second timeout
 - **Native Antigravity metrics**: model (with a `[1M]` tag for large context windows), account (email / plan tier), context bar, 5h and 7d quota bars with a reset countdown above 80%
 - **Optional extras**: execution mode (`[plan]`), estimated cost, running background tasks and subagents
 - **Cross-plugin integration**: writes context usage to `~/.gemini/oh-my-agy/state/ctx-<conversation_id>` for `oh-my-knowledge` auto-handoff
@@ -63,6 +63,8 @@ Changes apply on the next statusline refresh; no restart is needed.
 | `MODEL_CTX_TAG` | `true` | Append ` [1M]` to the model when the context window is 1M or larger |
 | `MODEL_STRIP_EFFORT` | `false` | Strip a trailing ` (High)` effort suffix from the model name |
 | `GIT_CACHE_TTL` | `10` | Seconds a git summary is reused; `0` disables the cache |
+| `GIT_STATUS_MODE` | `auto` | `auto` (full status + diff, degrades to branch-only on timeout), `branch` (`.git/HEAD` only, never runs `git`), or `off` |
+| `GIT_TIMEOUT` | `2` | Max integer seconds to wait for `git` before degrading to `.git/HEAD` branch-only (`0` disables the timeout) |
 | `QUOTA_FAMILY` | `all` | Quota buckets for the meters: `all` shows every reported family, `auto` follows the model, or force `gemini` / `3p` |
 | `SHOW_MODE` | `true` | Show the cycle mode (`auto`, `accept-edits`, `plan`) when active |
 | `SHOW_COST` | `false` | Show the estimated session spend in USD |

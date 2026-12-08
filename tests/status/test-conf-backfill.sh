@@ -55,10 +55,10 @@ end_test
 
 # ---------------- template ----------------
 start_test "template: sourced defaults, QUOTA_FAMILY=all, no icon assigned"
-out=$(env -u ACCOUNT_ICON -u QUOTA_FAMILY bash -c '. "$1"; printf "%s|%s|%s|%s|%s|%s|%s" "${THEME-}" "${GIT_CACHE_TTL-}" "${QUOTA_FAMILY-}" "${SHOW_MODE-}" "${SHOW_COST-}" "${SHOW_TASKS-}" "${ACCOUNT_ICON-unset}"' _ "$TPL")
-assert_eq "catppuccin|10|all|true|false|true|unset" "$out" "defaults"
+out=$(env -u ACCOUNT_ICON -u QUOTA_FAMILY -u GIT_STATUS_MODE -u GIT_TIMEOUT bash -c '. "$1"; printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "${THEME-}" "${GIT_CACHE_TTL-}" "${GIT_STATUS_MODE-}" "${GIT_TIMEOUT-}" "${QUOTA_FAMILY-}" "${SHOW_MODE-}" "${SHOW_COST-}" "${SHOW_TASKS-}" "${ACCOUNT_ICON-unset}"' _ "$TPL")
+assert_eq "catppuccin|10|auto|2|all|true|false|true|unset" "$out" "defaults"
 miss=$(oma_missing_conf_keys "$TPL" /dev/null | paste -sd, -)
-for k in QUOTA_FAMILY SHOW_MODE SHOW_COST SHOW_TASKS ACCOUNT_FORMAT MODEL_CTX_TAG; do assert_contains ",$miss," ",$k," "$k listed for an empty conf"; done
+for k in GIT_STATUS_MODE GIT_TIMEOUT QUOTA_FAMILY SHOW_MODE SHOW_COST SHOW_TASKS ACCOUNT_FORMAT MODEL_CTX_TAG; do assert_contains ",$miss," ",$k," "$k listed for an empty conf"; done
 assert_not_contains "$miss" "ICON" "icon is a commented example"
 end_test
 
@@ -137,12 +137,12 @@ end_test
 
 start_test "setup.sh: 24h stale sweep (gitcache, ctx, handoff rules); account-* and fresh files stay"
 S="$OMA_STATE_DIR"
-touch "$S/gitcache-old" "$S/gitcache-old.stamp" "$S/gitcache-new" "$S/ctx-old" "$S/ctx-new" "$S/handoff-gone" "$S/handoff-alive" "$S/ctx-alive" "$S/account-x"
+touch "$S/gitcache-old" "$S/gitcache-old.stamp" "$S/gitcache-old.slow" "$S/gitcache-new" "$S/gitcache-new.slow" "$S/ctx-old" "$S/ctx-new" "$S/handoff-gone" "$S/handoff-alive" "$S/ctx-alive" "$S/account-x"
 old=$(date -d '3 days ago' +%Y%m%d%H%M 2>/dev/null || date -v-3d +%Y%m%d%H%M)
-touch -t "$old" "$S/gitcache-old" "$S/gitcache-old.stamp" "$S/ctx-old" "$S/handoff-gone" "$S/handoff-alive" "$S/account-x"
+touch -t "$old" "$S/gitcache-old" "$S/gitcache-old.stamp" "$S/gitcache-old.slow" "$S/ctx-old" "$S/handoff-gone" "$S/handoff-alive" "$S/account-x"
 run_setup --hook >/dev/null
-for f in gitcache-old gitcache-old.stamp ctx-old handoff-gone; do assert_file_missing "$S/$f" "$f swept"; done
-for f in gitcache-new ctx-new ctx-alive handoff-alive account-x; do [ -e "$S/$f" ] || { echo "    FAIL: $f wrongly removed" >&2; TEST_FAILED=1; }; done
+for f in gitcache-old gitcache-old.stamp gitcache-old.slow ctx-old handoff-gone; do assert_file_missing "$S/$f" "$f swept"; done
+for f in gitcache-new gitcache-new.slow ctx-new ctx-alive handoff-alive account-x; do [ -e "$S/$f" ] || { echo "    FAIL: $f wrongly removed" >&2; TEST_FAILED=1; }; done
 end_test
 
 # ---------------- set-theme.sh ----------------
