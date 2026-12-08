@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.0-rc.3] - 2026-12-09
+
+### Added
+
+- **oh-my-status**: added `fancy2` layout with inline primary quota bars, 9-step Nerd Font circle meters for secondary quota families, and a dedicated CLI-colored cycle-mode line.
+- **oh-my-status**: added `GIT_STATUS_MODE` (`auto` | `branch` | `off`) and `GIT_TIMEOUT` (default `2` seconds) configuration options, with total-budget timeout enforcement (`timeout` / `gtimeout` / `perl` alarm fallback), zero-fork `.git/HEAD` branch fallback, and a slow-repo cooldown (`gitcache-*.slow`) that tracks live `.git/HEAD` branch switches without re-triggering timeouts.
+
+### Changed
+
+- **Documentation**: added single-plugin install URLs and Windows / shared knowledge base notes in `README.md`, `README.zh-TW.md`, and plugin READMEs.
+
+### Fixed
+
+- **oh-my-status**: prevented `Statusline error (command failed: signal: killed)` on slow filesystems (such as WSL `/mnt/*` 9p/drvfs or large repositories) where `git status` exceeds `agy`'s 5-second timeout and previously blocked cache writes.
+- **oh-my-status**: hardened Windows Git Bash path resolution (`configure.sh`), CRLF handling for Windows `jq.exe`, and `fancy2` primary quota family alignment with `model.id`.
+- **oh-my-status**: ensured every layout exits 0 when the optional quota row is empty (e.g. startup `{}` or missing `.quota`).
+
 ## [1.0.0-rc.2] - 2026-11-26
 
 ### Changed
