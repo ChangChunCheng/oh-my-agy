@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.0] - 2026-12-21
+
+First stable release of **oh-my-agy**, graduating `1.0.0-rc.0` through `1.0.0-rc.3` into GA.
+
+### Highlights
+
+- **oh-my-status**: themeable statusline with 9 themes and 7 layouts (including `fancy2`), cached git stats with configurable timeout (`GIT_TIMEOUT`) and `.git/HEAD` slow-repo fallback (`GIT_STATUS_MODE`), all-family quota row (`QUOTA_FAMILY=all`), context/mode/cost/tasks extras, and Windows Git Bash path/CRLF support.
+- **oh-my-knowledge**: local, git-versioned knowledge base (`kb-setup`, `kb-lookup`, `kb-distill`, `kb-handoff`, `kb-lint`), `SessionStart` / `PreInvocation` / `Stop` hooks, cross-plugin auto-handoff with `oh-my-status`, prerequisite checker (`check-deps.sh`), and macOS Homebrew auto-detection.
+- **Installation**: install both plugins from the repository URL or install a single plugin via its GitHub subdirectory URL.
+
+### Fixed
+
+- **oh-my-knowledge**: resolved fallback plugin root via `omk_native_path` in `hooks/session-start.sh` when `PLUGIN_ROOT` is unset, ensuring consistent physical/native script paths across symlinked directories and Windows Git Bash.
+
 ## [1.0.0-rc.3] - 2026-12-09
 
 ### Added
