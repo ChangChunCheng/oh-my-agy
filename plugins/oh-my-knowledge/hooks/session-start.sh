@@ -22,7 +22,7 @@ sid="${sid%$'\r'}"; cwd="${cwd%$'\r'}"
 
 # Plugin root: agy exports PLUGIN_ROOT; the hook's cwd is the plugin dir.
 root="${PLUGIN_ROOT:-}"
-[ -n "$root" ] || root="$(cd "$HOOK_DIR/.." 2>/dev/null && pwd)"
+[ -n "$root" ] || root="$(omk_native_path "$HOOK_DIR/..")"
 
 kb="$(omk_native_path "$OMK_KNOWLEDGE_DIR")"
 msg="Knowledge base: ${kb}. [[g:slug]] = ${kb}/global/<slug>.md; [[k:path]] = ${kb}/<path>.md. oh-my-knowledge scripts: ${root}/scripts (run them with bash). Conversation id: ${sid:-unknown}."
